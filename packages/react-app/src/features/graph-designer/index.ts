@@ -53,6 +53,9 @@ export {
   resolveGraphDesignerNodeId,
 } from './lib/delete-handlers';
 export {isSubsystemScopedFilter} from './lib/is-subsystem-scoped-filter';
+export {prepareDeletion} from './lib/prepare-deletion';
+export {completeDeletionPlan} from './lib/complete-deletion-plan';
+export type {DeletionPlan, DeletionScope} from './model/deletion-plan.types';
 export {createLinkOperations} from './lib/link-operations';
 export {mapIssueToValidationResult} from './lib/map-issue-to-validation-result';
 export {publishValidationResults} from './lib/publish-validation-results';

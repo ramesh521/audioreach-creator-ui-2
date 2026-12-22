@@ -9,10 +9,31 @@ import {logger} from '~shared/lib/logger';
 import type {DeleteSelectionResult} from '~shared/types';
 
 import {withMutationLock} from '../model/edit-session-slice';
-import type {UsecaseGraphData} from '../model/graph-data-slice';
+import type {DeletionPlan, DeletionScope} from '../model/deletion-plan.types';
+import type {Connection, UsecaseGraphData} from '../model/graph-data-slice';
 import type {GraphDesignerStore} from '../model/graph-designer-store';
 
 import {DELETE_HANDLERS_INNER} from './delete-handlers';
+
+export function canDeleteGraphNode(
+  graphData: UsecaseGraphData,
+  nodeId: string,
+  activeSubsystemId?: string | null,
+): boolean {
+  const subsystem = graphData.subsystems[nodeId];
+  if (subsystem) {
+    return (
+      nodeId !== activeSubsystemId &&
+      subsystem.childSubsystemIds.length === 0 &&
+      subsystem.subgraphs.length === 0
+    );
+  }
+  return (
+    nodeId in graphData.moduleInstances ||
+    nodeId in graphData.containers ||
+    nodeId in graphData.subgraphs
+  );
+}
 
 export function resolveNodeKind(
   graphData: UsecaseGraphData,
@@ -36,7 +57,7 @@ export function resolveNodeKind(
 function parentOf(graphData: UsecaseGraphData, nodeId: string): string | null {
   const moduleInstance = graphData.moduleInstances[nodeId];
   if (moduleInstance) {
-    return moduleInstance.containerSystemId;
+    return moduleInstance.containerSystemId || moduleInstance.subgraphSystemId;
   }
   const container = graphData.containers[nodeId];
   if (container) {
@@ -59,7 +80,9 @@ export function isAncestorOf(
   nodeId: string,
 ): boolean {
   let current = parentOf(graphData, nodeId);
-  while (current) {
+  const visited = new Set<string>();
+  while (current && !visited.has(current)) {
+    visited.add(current);
     if (current === ancestorId) {
       return true;
     }
@@ -92,6 +115,32 @@ function endpointCovered(
   );
 }
 
+export function connectionTouchesNodes(
+  graphData: UsecaseGraphData,
+  nodeIds: string[],
+  connection: Connection,
+): boolean {
+  return (
+    endpointCovered(graphData, nodeIds, connection.sourceSystemId) ||
+    endpointCovered(graphData, nodeIds, connection.destinationSystemId)
+  );
+}
+
+async function attemptDeletion(
+  operation: () => Promise<boolean>,
+): Promise<boolean> {
+  try {
+    return await operation();
+  } catch (error) {
+    logger.warn('Selection deletion request failed', {
+      action: 'delete_selection',
+      component: 'multiSelectDelete',
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return false;
+  }
+}
+
 export function filterEdgesCoveredByCascade(
   graphData: UsecaseGraphData,
   survivingRootIds: string[],
@@ -102,10 +151,7 @@ export function filterEdgesCoveredByCascade(
     if (!edge) {
       return true;
     }
-    return !(
-      endpointCovered(graphData, survivingRootIds, edge.sourceSystemId) ||
-      endpointCovered(graphData, survivingRootIds, edge.destinationSystemId)
-    );
+    return !connectionTouchesNodes(graphData, survivingRootIds, edge);
   });
 }
 
@@ -113,67 +159,141 @@ export async function deleteSelection(
   get: () => GraphDesignerStore,
   selectedNodeIds: string[],
   selectedEdgeIds: string[],
+  options?: {plan: DeletionPlan; scope: DeletionScope},
 ): Promise<DeleteSelectionResult> {
   const state = get();
-  if (state.mode !== 'edit' || !state.graphData) {
+  if (state.mode !== 'edit' || state.isMutating || !state.graphData) {
     return {deletedEdgeIds: [], deletedNodeIds: []};
   }
-
   const graphData = state.graphData;
-  const survivingRoots = filterCascadeRoots(graphData, selectedNodeIds);
+  if (
+    options &&
+    (options.plan.graphData !== graphData ||
+      (options.scope === 'entire-paths' && options.plan.resolutionError))
+  ) {
+    showToast(
+      'The deletion plan is no longer available. Please try again.',
+      'danger',
+    );
+    return {deletedEdgeIds: [], deletedNodeIds: []};
+  }
+  const survivingRoots = filterCascadeRoots(
+    graphData,
+    [...new Set(selectedNodeIds)].filter((id) =>
+      canDeleteGraphNode(graphData, id, state.activeSubsystemId),
+    ),
+  );
   const survivingEdges = filterEdgesCoveredByCascade(
     graphData,
     survivingRoots,
-    selectedEdgeIds,
+    [...new Set(selectedEdgeIds)],
   );
-  const total = survivingRoots.length + survivingEdges.length;
-  if (total === 0) {
+  if (survivingRoots.length + survivingEdges.length === 0) {
     return {deletedEdgeIds: [], deletedNodeIds: []};
   }
-
-  const results = await withMutationLock(get, () =>
-    Promise.allSettled([
-      ...survivingRoots.map(async (nodeId) => ({
-        id: nodeId,
-        kind: 'node' as const,
-        succeeded: await DELETE_HANDLERS_INNER[
-          resolveNodeKind(graphData, nodeId)
-        ](get, nodeId, {suppressToast: true}),
-      })),
-      ...survivingEdges.map(async (connectionId) => {
-        const connection = graphData.connections.find(
-          (candidate) => candidate.systemId === connectionId,
-        );
-        if (!connection) {
-          return {id: connectionId, kind: 'edge' as const, succeeded: false};
+  const {successfulEdges, successfulRoots, total} = await withMutationLock(
+    get,
+    async () => {
+      const successfulRoots: string[] = [];
+      // Snapshot-based reconciliation requires serial mutation handlers.
+      for (const id of survivingRoots) {
+        if (
+          await attemptDeletion(() =>
+            DELETE_HANDLERS_INNER[resolveNodeKind(graphData, id)](get, id, {
+              suppressToast: true,
+            }),
+          )
+        ) {
+          successfulRoots.push(id);
         }
-        return {
-          id: connectionId,
-          kind: 'edge' as const,
-          succeeded: await get().deleteLinkInner(
-            get,
-            connectionId,
-            connection.linkKind,
-            {suppressToast: true},
+      }
+      const contextPaths = options?.plan.paths ?? [];
+      const paths = options?.scope === 'entire-paths' ? contextPaths : [];
+      const connections = [
+        ...graphData.connections,
+        ...contextPaths.flatMap((path) => path.connections),
+      ];
+      const loadedLinkIds = new Set(
+        graphData.connections.map((link) => link.systemId),
+      );
+      const allEdgeIds = [
+        ...new Set([
+          ...survivingEdges,
+          ...paths.flatMap((path) =>
+            path.connections.map((link) => link.systemId),
           ),
-        };
-      }),
-    ]),
-  );
-
-  const successfulRoots = results.flatMap((result) =>
-    result.status === 'fulfilled' &&
-    result.value.succeeded &&
-    result.value.kind === 'node'
-      ? [result.value.id]
-      : [],
-  );
-  const successfulEdges = results.flatMap((result) =>
-    result.status === 'fulfilled' &&
-    result.value.succeeded &&
-    result.value.kind === 'edge'
-      ? [result.value.id]
-      : [],
+        ]),
+      ];
+      const coveredBySuccessfulRoot = (id: string) => {
+        const link = connections.find(
+          (connection) => connection.systemId === id,
+        );
+        return (
+          link !== undefined &&
+          connectionTouchesNodes(graphData, successfulRoots, link)
+        );
+      };
+      const remainingEdgeIds = allEdgeIds.filter(
+        (id) => !coveredBySuccessfulRoot(id),
+      );
+      const hiddenCascadeLinks = [
+        ...new Map(
+          connections
+            .filter(
+              (link) =>
+                !loadedLinkIds.has(link.systemId) &&
+                connectionTouchesNodes(graphData, successfulRoots, link),
+            )
+            .map((link) => [link.systemId, link]),
+        ).values(),
+      ];
+      if (hiddenCascadeLinks.length > 0) {
+        get().adjustSurvivingPortCounts([], hiddenCascadeLinks);
+        get().pruneDeletedLinkBookkeeping(
+          hiddenCascadeLinks.map((link) => link.systemId),
+        );
+      }
+      const eligiblePathIds = new Set(
+        paths
+          .filter((path) =>
+            path.connections.some(
+              (link) =>
+                selectedEdgeIds.includes(link.systemId) ||
+                connectionTouchesNodes(graphData, successfulRoots, link),
+            ),
+          )
+          .flatMap((path) => path.connections.map((link) => link.systemId)),
+      );
+      const successfulEdges: string[] = [];
+      for (const id of remainingEdgeIds) {
+        const link = connections.find(
+          (connection) => connection.systemId === id,
+        );
+        if (
+          !link ||
+          (!survivingEdges.includes(id) && !eligiblePathIds.has(id))
+        ) {
+          continue;
+        }
+        if (
+          await attemptDeletion(() =>
+            get().deleteLinkInner(get, id, link.linkKind, {
+              suppressToast: true,
+            }),
+          )
+        ) {
+          successfulEdges.push(id);
+          if (!loadedLinkIds.has(id)) {
+            get().adjustSurvivingPortCounts([], [link]);
+          }
+        }
+      }
+      return {
+        successfulEdges,
+        successfulRoots,
+        total: survivingRoots.length + remainingEdgeIds.length,
+      };
+    },
   );
   const succeeded = successfulRoots.length + successfulEdges.length;
   const failed = total - succeeded;
@@ -202,8 +322,7 @@ export async function deleteSelection(
       );
       return (
         edge !== undefined &&
-        (endpointCovered(graphData, successfulRoots, edge.sourceSystemId) ||
-          endpointCovered(graphData, successfulRoots, edge.destinationSystemId))
+        connectionTouchesNodes(graphData, successfulRoots, edge)
       );
     }),
     deletedNodeIds: selectedNodeIds.filter((nodeId) =>

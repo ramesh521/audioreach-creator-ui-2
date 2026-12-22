@@ -540,6 +540,46 @@ describe('createSubsystemOperations - removeFromSubsystem', () => {
 });
 
 describe('createSubsystemOperations - deleteSubsystem', () => {
+  it('reconciles backend incident-link cleanup while retaining other segments', async () => {
+    const {get, store, subsystemOperations} = makeTestStore();
+    store.setState({
+      graphData: {
+        ...makeEmptyGraphData(),
+        connections: [
+          {
+            destinationPortSystemId: 'p2',
+            destinationSystemId: 'ss-2',
+            linkKind: 'data',
+            linkType: 'NORMAL',
+            sourcePortSystemId: 'p1',
+            sourceSystemId: 'ss-1',
+            systemId: 'attached',
+          },
+          {
+            destinationPortSystemId: 'p3',
+            destinationSystemId: 'ss-3',
+            linkKind: 'data',
+            linkType: 'NORMAL',
+            sourcePortSystemId: 'p2',
+            sourceSystemId: 'ss-2',
+            systemId: 'remaining',
+          },
+        ],
+        subsystems: {'ss-1': makeSubsystem()},
+      },
+    });
+    await enterEditMode(store);
+    mockDeleteSubsystemApi.mockResolvedValueOnce({
+      data: {name: 'SS1', naturalId: 1, systemId: 'ss-1'},
+      message: 'ok',
+      success: true,
+    });
+    expect(await subsystemOperations.deleteSubsystem(get, 'ss-1')).toBe(true);
+    expect(
+      store.getState().graphData?.connections.map((link) => link.systemId),
+    ).toEqual(['remaining']);
+  });
+
   it('removes the subsystem from graphData on success', async () => {
     const {get, store, subsystemOperations} = makeTestStore();
     store.setState({

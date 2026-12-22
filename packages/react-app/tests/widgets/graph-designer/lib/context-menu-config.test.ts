@@ -5,12 +5,16 @@
 
 jest.mock('~shared/lib/logger');
 jest.mock('~features/graph-designer/lib/multi-select-delete', () => ({
+  ...jest.requireActual<typeof SelectionDeleteModule>(
+    '~features/graph-designer/lib/multi-select-delete',
+  ),
   deleteSelection: jest
     .fn()
     .mockResolvedValue({deletedEdgeIds: [], deletedNodeIds: []}),
 }));
 
 import {NODE_KIND} from '~entities/graph';
+import type * as SelectionDeleteModule from '~features/graph-designer/lib/multi-select-delete';
 import {
   getManualLinkGroupId,
   type GraphDesignerStore,
@@ -69,6 +73,9 @@ function makeOptions(
   return {
     onAddToManualUsecase: jest.fn(),
     onRemoveFromManualUsecase: jest.fn(),
+    onRequestDelete: jest
+      .fn()
+      .mockResolvedValue({deletedEdgeIds: [], deletedNodeIds: []}),
     onRequestMoveToSubsystem: jest.fn(),
     subsystemScoped: false,
     ...overrides,
@@ -148,7 +155,8 @@ function makeInterSubgraphLinkStore(
 describe('context-menu-config', () => {
   it('uses the shared deletion command for the subgraph Delete button', () => {
     const store = makeStore();
-    configFor(store).onAction('delete', {
+    const options = makeOptions();
+    configFor(store, options).onAction('delete', {
       kind: 'subgraph',
       node: {
         id: 'subgraph-visual',
@@ -157,25 +165,18 @@ describe('context-menu-config', () => {
       } as never,
     });
 
-    expect(deleteSelection).toHaveBeenCalledWith(
-      expect.any(Function),
-      ['sg-system-1'],
-      [],
-    );
+    expect(options.onRequestDelete).toHaveBeenCalledWith(['sg-system-1'], []);
   });
 
   it('uses the shared deletion command for the connection Delete button', () => {
     const store = makeStore();
-    configFor(store).onAction('delete', {
+    const options = makeOptions();
+    configFor(store, options).onAction('delete', {
       edge: {edgeKind: 'data', id: 'link-system-1'} as never,
       kind: 'data-link',
     });
 
-    expect(deleteSelection).toHaveBeenCalledWith(
-      expect.any(Function),
-      [],
-      ['link-system-1'],
-    );
+    expect(options.onRequestDelete).toHaveBeenCalledWith([], ['link-system-1']);
   });
 
   it('ignores a stale Delete button action after leaving edit mode', () => {
@@ -271,7 +272,8 @@ describe('context-menu-config', () => {
     ]);
   });
 
-  // Verifies that Remove is dispatched with the domain subgraph ID for both node forms.
+  // Verifies that Remove is dispatched with the domain subgraph ID for both node
+  // forms.
   it.each([
     ['start-connection', {command: 'start', edgeMode: 'normal'}],
     ['start-ec-link', {command: 'start', edgeMode: 'EC'}],
@@ -809,7 +811,8 @@ describe('context-menu-config', () => {
     },
   );
 
-  // Verifies that Expand uses the subsystem domain ID rather than the visual node ID.
+  // Verifies that Expand uses the subsystem domain ID rather than the visual node
+  // ID.
   it('expands a subsystem using its domain subsystem id', () => {
     const store = makeStore({
       graphData: {

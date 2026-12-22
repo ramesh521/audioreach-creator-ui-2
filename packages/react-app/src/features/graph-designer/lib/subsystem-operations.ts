@@ -159,6 +159,12 @@ export function createSubsystemOperations(
     subsystemId: string,
     options?: InnerActionOptions,
   ): Promise<boolean> {
+    const incidentLinks =
+      get().graphData?.connections.filter(
+        (link) =>
+          link.sourceSystemId === subsystemId ||
+          link.destinationSystemId === subsystemId,
+      ) ?? [];
     const result = await deleteSubsystemApi(projectId, subsystemId);
     if (hasBlockingIssues(result) || !result.data) {
       if (!options?.suppressToast) {
@@ -168,6 +174,24 @@ export function createSubsystemOperations(
         );
       }
       return false;
+    }
+
+    if (incidentLinks.length > 0) {
+      await get().applyComponentCollection({
+        added: {controlLinks: [], dataLinks: [], spfModules: []},
+        deleted: {
+          controlLinks: incidentLinks
+            .filter((link) => link.linkKind === 'control')
+            .map((link) => link.systemId),
+          dataLinks: incidentLinks
+            .filter((link) => link.linkKind === 'data')
+            .map((link) => link.systemId),
+          spfModules: [],
+        },
+        updated: {controlLinks: [], dataLinks: [], spfModules: []},
+      });
+    } else {
+      get().markDirty();
     }
 
     set((s) => {
@@ -191,7 +215,6 @@ export function createSubsystemOperations(
         graphData: {...s.graphData, subsystems},
       };
     });
-    get().markDirty();
     return true;
   }
 

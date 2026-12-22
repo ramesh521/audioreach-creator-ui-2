@@ -13,7 +13,6 @@ import {
   type PortIoType,
 } from '~entities/graph';
 import {
-  deleteSelection,
   getManualLinkGroupId,
   type ManualLinkSelection,
   resolveGraphDesignerNodeId,
@@ -28,6 +27,7 @@ import type {
   EdgeMode,
   VisualizerContextMenuConfig,
 } from '~features/usecase-visualizer';
+import type {DeleteSelectionResult} from '~shared/types';
 
 const LINK_MENU_ACTIONS = {
   completeEcLink: 'complete-ec-link',
@@ -57,6 +57,10 @@ const COMPLETE_LINK_ACTIONS: ReadonlySet<string> = new Set([
 export interface ContextMenuConfigOptions {
   onAddToManualUsecase: (target: ManualUsecaseTarget) => void;
   onRemoveFromManualUsecase: (target: ManualUsecaseTarget) => void;
+  onRequestDelete: (
+    nodeIds: string[],
+    edgeIds: string[],
+  ) => Promise<DeleteSelectionResult>;
   onRequestMoveToSubsystem: (nodeId: string) => void;
   /** Show move actions at Subsystem and System Workflow levels. */
   subsystemScoped: boolean;
@@ -514,7 +518,7 @@ export function buildContextMenuConfig(
         }
         if (actionId === 'delete') {
           // The shared command includes backend calls and child cascades.
-          void deleteSelection(get, [nodeId], []);
+          void options.onRequestDelete([nodeId], []);
           return;
         }
         if (actionId === 'move-to-subsystem') {
@@ -536,7 +540,7 @@ export function buildContextMenuConfig(
         return;
       }
       if (actionId === 'delete') {
-        void deleteSelection(get, [], [target.edge.id]);
+        void options.onRequestDelete([], [target.edge.id]);
       }
       if (actionId === 'exclude-link') {
         store.excludeLink(get, target.edge.id);

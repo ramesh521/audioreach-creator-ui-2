@@ -49,7 +49,6 @@ import {
   type ApplyUsecaseChangesArgs,
   computeReloadUsecases,
   createLinkOperations,
-  deleteSelection,
   getManualLinkGroupId,
   GraphDesignerStoreContext,
   isSubsystemScopedFilter,
@@ -133,8 +132,10 @@ import {collapseSetForLevel} from '../lib/subgraph-collapse';
 import {buildSubsystemBreadcrumbPath} from '../lib/subsystem-breadcrumbs';
 
 import {DisplayOptionsPopover} from './display-options-popover';
+import {DeleteScopeDialog} from './delete-scope-dialog';
 import {MoveToSubsystemDialog} from './move-to-subsystem-dialog';
 import {useSubgraphKvMetadataRefresh} from './use-subgraph-kv-metadata-refresh';
+import {useSelectionDeletion} from './use-selection-deletion';
 
 interface GraphDesignerProps {
   projectId: string;
@@ -510,6 +511,8 @@ const GraphDesigner: React.FC<GraphDesignerProps> = ({
 
   // Store API for imperative action calls and provider value for new tabs.
   const store = useGraphDesignerStore();
+  const selectionDeletion = useSelectionDeletion(store, projectId);
+  const {requestDeletion} = selectionDeletion;
   // SGKV metadata is lifecycle work, not Key Configurator-tab work.
   useSubgraphKvMetadataRefresh(projectId);
 
@@ -1056,6 +1059,7 @@ const GraphDesigner: React.FC<GraphDesignerProps> = ({
     const baseContextMenu = buildContextMenuConfig(store.getState, {
       onAddToManualUsecase: handleAddToManualUsecase,
       onRemoveFromManualUsecase: handleRemoveFromManualUsecase,
+      onRequestDelete: requestDeletion,
       onRequestMoveToSubsystem: setMoveNodeId,
       subsystemScoped: filterComponentsBySubsystem,
     });
@@ -1088,6 +1092,7 @@ const GraphDesigner: React.FC<GraphDesignerProps> = ({
     handleAddToManualUsecase,
     handleRemoveFromManualUsecase,
     open,
+    requestDeletion,
     setMoveNodeId,
     store,
   ]);
@@ -1470,7 +1475,7 @@ const GraphDesigner: React.FC<GraphDesignerProps> = ({
       }: {
         edgeIds: string[];
         nodeIds: string[];
-      }) => deleteSelection(store.getState, nodeIds, edgeIds),
+      }) => requestDeletion(nodeIds, edgeIds),
       onSubgraphCollapse: (subgraphId: number) => {
         setCollapseByLevel((prev) => ({
           ...prev,
@@ -1501,6 +1506,7 @@ const GraphDesigner: React.FC<GraphDesignerProps> = ({
       setSelection,
       setKeyConfiguratorSelectedItems,
       linkOperations,
+      requestDeletion,
       store,
     ],
   );
@@ -1766,6 +1772,21 @@ const GraphDesigner: React.FC<GraphDesignerProps> = ({
 
   return (
     <div className="flex h-full flex-col">
+      <DeleteScopeDialog
+        isDeleting={selectionDeletion.isDeleting}
+        onCancel={selectionDeletion.cancel}
+        onConfirm={selectionDeletion.confirm}
+        plan={selectionDeletion.plan}
+      />
+      {selectionDeletion.isPreparing && (
+        <div
+          className="text-neutral-secondary flex items-center gap-2 p-2 text-sm"
+          role="status"
+        >
+          <ProgressRing />
+          <span>Resolving deletion paths…</span>
+        </div>
+      )}
       {isExpandCollapsePending &&
         createPortal(
           <div

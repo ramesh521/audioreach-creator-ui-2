@@ -16,6 +16,10 @@ import {
 } from '~features/graph-designer/lib/multi-select-delete';
 import type {UsecaseGraphData} from '~features/graph-designer/model/graph-data-slice';
 import type {GraphDesignerStore} from '~features/graph-designer/model/graph-designer-store';
+import {prepareDeletion} from '~features/graph-designer/lib/prepare-deletion';
+import {resolveSubsystemLinkPaths} from '~features/graph-designer/lib/subsystem-link-paths';
+
+import {subsystemLinkFixture} from '../test-utils/subsystem-link-fixture';
 
 const mockShowToast = jest.mocked(showToast);
 
@@ -146,6 +150,7 @@ function makeStore(
   overrides: Partial<GraphDesignerStore> = {},
 ): GraphDesignerStore {
   return {
+    adjustSurvivingPortCounts: jest.fn(),
     beginMutation: jest.fn(),
     deleteContainerInner: jest.fn().mockResolvedValue(true),
     deleteLinkInner: jest.fn().mockResolvedValue(true),
@@ -156,6 +161,7 @@ function makeStore(
     graphData: graphData(),
     isMutating: false,
     mode: 'edit',
+    pruneDeletedLinkBookkeeping: jest.fn(),
     ...overrides,
   } as unknown as GraphDesignerStore;
 }
@@ -199,6 +205,166 @@ describe('multi-select-delete pure helpers', () => {
 });
 
 describe('deleteSelection', () => {
+  it('deletes a complete boundary chain without a separate direct module link', async () => {
+    const data = subsystemLinkFixture();
+    data.connections = data.connections.filter(
+      (link) => link.systemId !== 'main',
+    );
+    const store = makeStore({graphData: data});
+    const result = await deleteSelection(() => store, [], ['inside'], {
+      plan: prepareDeletion(data, [], ['inside']),
+      scope: 'entire-paths',
+    });
+    expect(
+      jest
+        .mocked(store.deleteLinkInner)
+        .mock.calls.map((call) => call[1])
+        .sort(),
+    ).toEqual(['inside', 'outside']);
+    expect(result.deletedEdgeIds).toEqual(['inside']);
+  });
+
+  it('waits for reconciliation before submitting the next link deletion', async () => {
+    const data = subsystemLinkFixture();
+    let finish: (succeeded: boolean) => void = () => undefined;
+    const pending = new Promise<boolean>((resolve) => {
+      finish = resolve;
+    });
+    const store = makeStore({
+      deleteLinkInner: jest
+        .fn()
+        .mockResolvedValue(true)
+        .mockImplementationOnce(() => pending),
+      graphData: data,
+    });
+    const deletion = deleteSelection(() => store, [], ['inside'], {
+      plan: prepareDeletion(data, [], ['inside']),
+      scope: 'entire-paths',
+    });
+    expect(store.deleteLinkInner).toHaveBeenCalledTimes(1);
+    finish(true);
+    await deletion;
+    expect(store.deleteLinkInner).toHaveBeenCalledTimes(3);
+  });
+
+  it('reconciles hidden link endpoints discovered during preparation', async () => {
+    const full = subsystemLinkFixture();
+    const data = {...full, connections: [full.connections[2]]};
+    const store = makeStore({graphData: data});
+    const plan = prepareDeletion(
+      data,
+      ['a'],
+      [],
+      undefined,
+      resolveSubsystemLinkPaths(full),
+    );
+    await deleteSelection(() => store, ['a'], [], {
+      plan,
+      scope: 'entire-paths',
+    });
+    expect(store.adjustSurvivingPortCounts).toHaveBeenCalledWith(
+      [],
+      [full.connections[0]],
+    );
+    expect(store.adjustSurvivingPortCounts).toHaveBeenCalledWith(
+      [],
+      [full.connections[1]],
+    );
+    expect(store.pruneDeletedLinkBookkeeping).toHaveBeenCalledWith(['inside']);
+    expect(store.deleteLinkInner).toHaveBeenCalledTimes(1);
+  });
+
+  it('deletes remaining path segments after the backend node cascade', async () => {
+    const data = subsystemLinkFixture();
+    const store = makeStore({graphData: data});
+    store.deleteModuleInstanceInner = jest.fn(async () => {
+      store.graphData = {
+        ...data,
+        connections: data.connections.filter(
+          (link) => link.sourceSystemId !== 'a',
+        ),
+      };
+      return true;
+    });
+    const result = await deleteSelection(() => store, ['a'], [], {
+      plan: prepareDeletion(data, ['a'], []),
+      scope: 'entire-paths',
+    });
+    expect(store.deleteLinkInner).toHaveBeenCalledTimes(1);
+    expect(store.deleteLinkInner).toHaveBeenCalledWith(
+      expect.any(Function),
+      'outside',
+      'data',
+      {suppressToast: true},
+    );
+    expect(result.deletedNodeIds).toEqual(['a']);
+    expect(mockShowToast).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains remaining segments for selected-only node deletion', async () => {
+    const data = subsystemLinkFixture();
+    const store = makeStore({graphData: data});
+    await deleteSelection(() => store, ['a'], [], {
+      plan: prepareDeletion(data, ['a'], []),
+      scope: 'selected-items',
+    });
+    expect(store.deleteLinkInner).not.toHaveBeenCalled();
+  });
+
+  it('does not clean up paths when their selected node failed to delete', async () => {
+    const data = subsystemLinkFixture();
+    const store = makeStore({
+      deleteModuleInstanceInner: jest.fn().mockResolvedValue(false),
+      graphData: data,
+    });
+    await deleteSelection(() => store, ['a'], [], {
+      plan: prepareDeletion(data, ['a'], []),
+      scope: 'entire-paths',
+    });
+    expect(store.deleteLinkInner).not.toHaveBeenCalled();
+    expect(mockShowToast).toHaveBeenCalledWith(
+      'Failed to delete selected items',
+      'danger',
+    );
+  });
+
+  it('deduplicates selected path segments and reports partial failures', async () => {
+    const data = subsystemLinkFixture();
+    const store = makeStore({
+      deleteLinkInner: jest
+        .fn()
+        .mockImplementation(async (_get, id: string) => id !== 'outside'),
+      graphData: data,
+    });
+    const result = await deleteSelection(() => store, [], ['inside', 'main'], {
+      plan: prepareDeletion(data, [], ['inside', 'main']),
+      scope: 'entire-paths',
+    });
+    expect(store.deleteLinkInner).toHaveBeenCalledTimes(3);
+    expect(result.deletedEdgeIds).toEqual(['inside', 'main']);
+    expect(mockShowToast).toHaveBeenCalledWith(
+      '2 of 3 deletions succeeded',
+      'warning',
+    );
+  });
+
+  it('rejects stale snapshots and incomplete entire-path requests before mutation', async () => {
+    const data = subsystemLinkFixture();
+    const store = makeStore({graphData: {...data}});
+    await deleteSelection(() => store, [], ['inside'], {
+      plan: prepareDeletion(data, [], ['inside']),
+      scope: 'entire-paths',
+    });
+    expect(store.beginMutation).not.toHaveBeenCalled();
+    data.connections = [data.connections[0]];
+    store.graphData = data;
+    await deleteSelection(() => store, [], ['inside'], {
+      plan: prepareDeletion(data, [], ['inside']),
+      scope: 'entire-paths',
+    });
+    expect(store.deleteLinkInner).not.toHaveBeenCalled();
+  });
+
   it('returns silently outside edit mode', async () => {
     const store = makeStore({mode: 'view'});
     await deleteSelection(() => store, ['mod-1'], ['link-independent']);

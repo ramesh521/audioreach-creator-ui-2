@@ -6,6 +6,12 @@
 jest.mock('~shared/lib/logger');
 
 import {NODE_KIND, type LevelView, type NodeKind} from '~entities/graph';
+import type * as SelectionDeleteModule from '~features/graph-designer/lib/multi-select-delete';
+import {
+  type DeletionPlan,
+  GraphDesignerStoreContext,
+  type GraphDesignerStore,
+} from '~features/graph-designer';
 import {
   buildLevelViewFromGraphData,
   buildSubsystemLevelViewFromGraphData,
@@ -53,7 +59,7 @@ interface MockUsecaseVisualizerProps {
     onSelectionDeleted?: (payload: {
       edgeIds: string[];
       nodeIds: string[];
-    }) => void;
+    }) => Promise<unknown>;
   };
   graph?: LevelView;
   rendering?: {nodeDisplayConfig?: NodeDisplayConfig};
@@ -126,7 +132,16 @@ jest.mock('~features/graph-designer/lib/link-operations', () => ({
   createLinkOperations: jest.fn(() => ({connectPorts: mockConnectPorts})),
 }));
 
+jest.mock('~features/graph-designer/lib/complete-deletion-plan', () => ({
+  completeDeletionPlan: jest.fn(
+    async (_projectId: string, plan: DeletionPlan) => plan,
+  ),
+}));
+
 jest.mock('~features/graph-designer/lib/multi-select-delete', () => ({
+  ...jest.requireActual<typeof SelectionDeleteModule>(
+    '~features/graph-designer/lib/multi-select-delete',
+  ),
   deleteSelection: jest.fn().mockResolvedValue(undefined),
 }));
 
@@ -238,10 +253,6 @@ import {
 } from '@testing-library/react';
 
 import type {UsecaseDto} from '~entities/usecases';
-import {
-  GraphDesignerStoreContext,
-  type GraphDesignerStore,
-} from '~features/graph-designer';
 import {SubsystemBrowser} from '~features/subsystem-browser/ui/subsystem-browser';
 import {deleteSelection} from '~features/graph-designer/lib/multi-select-delete';
 import {createGraphDesignerStore} from '~features/graph-designer/model/graph-designer-store';
@@ -264,6 +275,7 @@ import {buildContextMenuConfig} from '~widgets/graph-designer/lib/context-menu-c
 import {layoutLevelView} from '~widgets/graph-designer/lib/level-view-layout';
 import {tabLayoutService} from '~widgets/project-layout/project-layout-manager';
 import GraphDesigner from '~widgets/graph-designer/ui/graph-designer';
+import {subsystemLinkFixture} from '../../../features/graph-designer/test-utils/subsystem-link-fixture';
 
 const PROJECT_ID = 'proj-1';
 
@@ -308,6 +320,20 @@ function makeGraphData(): UsecaseGraphData {
     },
     subsystems: {},
   };
+}
+
+function makeLinkedGraphData(): UsecaseGraphData {
+  const data = makeGraphData();
+  data.connections.push({
+    destinationPortSystemId: 'in',
+    destinationSystemId: 'mod-1',
+    linkKind: 'data',
+    linkType: 'NORMAL',
+    sourcePortSystemId: 'out',
+    sourceSystemId: 'mod-1',
+    systemId: 'link-1',
+  });
+  return data;
 }
 
 function makeUserPreferences(
@@ -399,6 +425,7 @@ function renderGraphDesigner(options?: {
   graphDesignerStore.setState({
     graphData: options?.graphData,
     graphDataStatus: options?.graphData ? 'ready' : 'uninitialized',
+    mode: 'edit',
     moduleListStatus: 'ready',
     selectedUsecases: options?.graphData ? ['uc-1'] : [],
     subgraphListStatus: 'ready',
@@ -1334,23 +1361,69 @@ describe('GraphDesigner — enable overlay sync', () => {
 });
 
 describe('GraphDesigner - visualizer wiring', () => {
-  it('calls deleteSelection once for a mixed keyboard selection', async () => {
+  it('shows one scope dialog for mixed subsystem-related selections', async () => {
+    renderGraphDesigner({graphData: subsystemLinkFixture()});
+    await screen.findByTestId('usecase-visualizer');
+    await act(async () => {
+      void mockVisualizerProps?.eventHandlers?.onSelectionDeleted?.({
+        edgeIds: ['inside', 'main'],
+        nodeIds: ['a'],
+      });
+    });
+    expect(screen.getAllByText('Choose deletion scope')).toHaveLength(1);
+    expect(deleteSelection).not.toHaveBeenCalled();
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole('button', {
+          name: 'Delete entire module-to-module paths',
+        }),
+      );
+    });
+    expect(deleteSelection).toHaveBeenCalledTimes(1);
+    expect(deleteSelection).toHaveBeenCalledWith(
+      expect.any(Function),
+      ['a'],
+      ['inside', 'main'],
+      expect.objectContaining({scope: 'entire-paths'}),
+    );
+  });
+
+  it('deletes a module without a subsystem connection without prompting', async () => {
     const {graphDesignerStore} = renderGraphDesigner({
       graphData: makeGraphData(),
     });
     await screen.findByTestId('usecase-visualizer');
+    await act(async () => {
+      await mockVisualizerProps?.eventHandlers?.onSelectionDeleted?.({
+        edgeIds: [],
+        nodeIds: ['mod-1'],
+      });
+    });
+    expect(screen.queryByText('Choose deletion scope')).not.toBeInTheDocument();
+    expect(deleteSelection).toHaveBeenCalledWith(
+      graphDesignerStore.getState,
+      ['mod-1'],
+      [],
+    );
+  });
 
-    act(() => {
-      mockVisualizerProps?.eventHandlers?.onSelectionDeleted?.({
+  it('calls deleteSelection once for a mixed keyboard selection', async () => {
+    const {graphDesignerStore} = renderGraphDesigner({
+      graphData: makeLinkedGraphData(),
+    });
+    await screen.findByTestId('usecase-visualizer');
+
+    await act(async () => {
+      await mockVisualizerProps?.eventHandlers?.onSelectionDeleted?.({
         edgeIds: ['link-1'],
-        nodeIds: ['module-1'],
+        nodeIds: ['mod-1'],
       });
     });
 
     expect(deleteSelection).toHaveBeenCalledTimes(1);
     expect(deleteSelection).toHaveBeenCalledWith(
       graphDesignerStore.getState,
-      ['module-1'],
+      ['mod-1'],
       ['link-1'],
     );
   });
@@ -1438,28 +1511,28 @@ describe('GraphDesigner - visualizer wiring', () => {
     });
     await screen.findByTestId('usecase-visualizer');
 
-    act(() => {
-      mockVisualizerProps?.eventHandlers?.onSelectionDeleted?.({
+    await act(async () => {
+      await mockVisualizerProps?.eventHandlers?.onSelectionDeleted?.({
         edgeIds: [],
-        nodeIds: ['container-cnt-1:sg-1'],
+        nodeIds: ['cnt-1'],
       });
     });
 
     expect(deleteSelection).toHaveBeenCalledWith(
       graphDesignerStore.getState,
-      ['container-cnt-1:sg-1'],
+      ['cnt-1'],
       [],
     );
   });
 
   it('calls deleteSelection for edge-only selections', async () => {
     const {graphDesignerStore} = renderGraphDesigner({
-      graphData: makeGraphData(),
+      graphData: makeLinkedGraphData(),
     });
     await screen.findByTestId('usecase-visualizer');
 
-    act(() => {
-      mockVisualizerProps?.eventHandlers?.onSelectionDeleted?.({
+    await act(async () => {
+      await mockVisualizerProps?.eventHandlers?.onSelectionDeleted?.({
         edgeIds: ['link-1'],
         nodeIds: [],
       });
